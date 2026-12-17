@@ -1,0 +1,19 @@
+# Settings for the vendored provenance package ({{pkg_path}}); see research-kit/provenance/README.md.
+project: {{project}}
+env_prefix: {{prefix}}                 # env vars: {{prefix}}_RUN_DIR, {{prefix}}_RUN_ID, {{prefix}}_RUN_ATTEMPT, ...
+wandb_project: {{project}}
+default_task: null                    # e.g. math: first group component for `xp import` and release names
+paths:                                # defaults shown; relative to this file's dir (the repo root)
+  data: data                          # its resolved parent is the machine's work root (data/ may be a symlink)
+  runs: data/runs                     # flat index: data/runs/<run_id> -> the run dir
+  runs_root: runs                     # run dirs, under the work root: runs/<group>/<run_id>
+  releases: data                      # releases, under the work root: data/<task>/<name>/
+  experiments: experiments            # docs, INDEX.md, runs/ (manifests), datasets/ (release cards)
+  configs: configs                    # searched by the config module
+doc_prefixes: [experiments/, .claude/]   # uncommitted changes here (or to any *.md) don't make a run dirty
+external_dir: null                    # e.g. external: record the commit of every git checkout in it
+cluster_env: [{{prefix}}_CLUSTER]     # env vars naming the cluster, recorded in env.cluster
+clusters: {}                          # for `xp pull`; each: {host: <ssh host>, runs: [<checkout>/data/runs, ...]} (globs ok)
+#  mycluster: {host: mycluster, runs: [/scratch/me/{{project}}/data/runs]}
+{{config_module}}
+# adapter: {{pkg}}.provenance_adapter   # optional hooks: suggest_group, perm_path, config_args, run_meta

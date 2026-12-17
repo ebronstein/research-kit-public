@@ -1,0 +1,15 @@
+# Example ~/.ssh/config entries. install.sh never touches ~/.ssh: copy what you need by hand and follow your cluster's
+# access policy. Private keys never go in this repo.
+
+# UseKeychain exists only on macOS. Without this line, a config synced from a Mac makes Linux ssh abort.
+IgnoreUnknown UseKeychain
+
+Host alpha
+    HostName login.alpha.example.edu
+    User <username>
+    IdentityFile ~/.ssh/<your-key>
+    # Reuse one connection for the many short ssh/rsync calls the scripts make.
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 1h
+    ServerAliveInterval 60

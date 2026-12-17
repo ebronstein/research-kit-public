@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# spawn-session: start a child Claude session on this machine that keeps working,
+# and keeps talking to its parent, while the user's laptop is asleep.
+#
+#   spawn-session --name myproj/baselines "Run the baselines; report to me when done."
+#   spawn-session --name myproj/eval --worktree --effort high --task-file /path/brief.md
+#   spawn-session --list                 # background sessions and who started them
+#   spawn-session --dry-run --name x "task"
+#
+# Use it from a session that was itself started on this machine (`claude --remote-control <name>`
+# in tmux), not from a desktop-app session: app sessions start children with the app's
+# start_session tool, and their messages need the laptop awake. Background:
+# ~/research-kit/knowledge/sessions_spawn_and_message.md
+#
+# What it does:
+#   - optionally makes a git worktree (<repo>/.claude/worktrees/<slug>, branch claude/<slug>)
+#     and copies the main checkout's .env into it
+#   - runs `claude --bg --remote-control <name>`, so the child is a full session that
+#     shows up in the Claude app / claude.ai/code and on `claude agents`, and is reachable
+#     from other sessions on this machine with SendMessage
+#   - finds the calling session's message address (its socket in $XDG_RUNTIME_DIR/cc-socks or /tmp/cc-socks)
+#     and puts it, with the parent's name, at the top of the child's first prompt
+#   - uses the parent's permission mode (default auto), because a session in a different
+#     mode holds incoming cross-session messages for the user's approval
+#   - records the spawn in ~/.local/state/spawn-session/sessions.tsv
+#
+# Options:
+#   --name NAME          child's session name (required). Prefix it with the parent's
+#                        family so the app's flat list groups them: "<family>/<child>".
+#   --task-file FILE     read the task from FILE (else the remaining args are the task)
+#   --cwd DIR            directory to run in (default: current directory)
+#   --worktree           run in a new git worktree of the repo at --cwd; the slug is the
+#                        name with / -> - (override with --worktree-slug SLUG)
+#   --parent NAME        parent's session name, for the child's prompt (default: the
+#                        parent's --remote-control/-n name, read from its command line)
+#   --model M  --effort E  --permission-mode P
+#   --no-remote-control  don't connect the child to claude.ai (still messageable on this machine)
+#   --dry-run            print what would run
+set -euo pipefail
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spawn-session"
+SOCK_DIRS=("${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cc-socks" /tmp/cc-socks)
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
+
+NAME="" TASK_FILE="" CWD="$PWD" WORKTREE=0 SLUG="" PARENT_NAME="" MODEL="" EFFORT=""
+PERM="" RC=1 DRY=0 LIST=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --name) NAME="$2"; shift 2 ;;
+    --task-file) TASK_FILE="$2"; shift 2 ;;
+    --cwd) CWD="$2"; shift 2 ;;
+    --worktree) WORKTREE=1; shift ;;
+    --worktree-slug) WORKTREE=1; SLUG="$2"; shift 2 ;;
+    --parent) PARENT_NAME="$2"; shift 2 ;;
+    --model) MODEL="$2"; shift 2 ;;
+    --effort) EFFORT="$2"; shift 2 ;;
+    --permission-mode) PERM="$2"; shift 2 ;;
+    --no-remote-control) RC=0; shift ;;
+    --dry-run) DRY=1; shift ;;
+    --list) LIST=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) echo "spawn-session: unknown option $1 (see --help)" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+
+if [ "$LIST" = 1 ]; then
+  claude agents --json 2>/dev/null | python3 -c "$(cat <<'PY'
+import json, sys, os
+state = os.path.expanduser(sys.argv[1]) + "/sessions.tsv"
+parents = {}
+if os.path.exists(state):
+    for line in open(state):
+        f = line.rstrip("\n").split("\t")
+        if len(f) >= 4: parents[f[1]] = f[3]
+for a in json.load(sys.stdin):
+    sid = a.get("sessionId", "")
+    st, nm, cwd = a.get("status", "?"), a.get("name") or "-", a.get("cwd", "")
+    print(f"{st:8} {sid[:8]:8}  {nm:40}  parent={parents.get(sid, '-')}  {cwd}")
+PY
+)" "$STATE_DIR"
+  exit 0
+fi
+
+[ -n "$NAME" ] || { echo "spawn-session: --name is required" >&2; exit 2; }
+if [ -n "$TASK_FILE" ]; then TASK="$(cat "$TASK_FILE")"; else TASK="$*"; fi
+[ -n "$TASK" ] || { echo "spawn-session: no task given" >&2; exit 2; }
+
+# --- the calling session: the nearest ancestor process that owns a cc-socks socket
+PARENT_PID="" SOCK_DIR="" ; p=$$
+while [ -n "$p" ] && [ "$p" -gt 1 ]; do
+  for d in "${SOCK_DIRS[@]}"; do
+    if [ -S "$d/$p.sock" ]; then PARENT_PID=$p SOCK_DIR=$d; break 2; fi
+  done
+  p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+done
+PARENT_ADDR="" PARENT_CMD=""
+if [ -n "$PARENT_PID" ]; then
+  PARENT_ADDR="uds:$SOCK_DIR/$PARENT_PID.sock"
+  PARENT_CMD="$(tr '\0' '\n' < /proc/$PARENT_PID/cmdline)"
+  if [ -z "$PARENT_NAME" ]; then
+    # Background sessions run in recycled `claude bg-spare` processes whose command line
+    # has no name, so ask `claude agents` first, then fall back to the command line.
+    PARENT_NAME="$(claude agents --json 2>/dev/null | python3 -c 'import json,sys
+for a in json.load(sys.stdin):
+    if str(a.get("pid")) == sys.argv[1]: print(a.get("name") or ""); break' "$PARENT_PID" || true)"
+  fi
+  if [ -z "$PARENT_NAME" ]; then
+    PARENT_NAME="$(printf '%s\n' "$PARENT_CMD" | awk 'prev=="--remote-control"||prev=="-n"||prev=="--name"{print; exit} {prev=$0}')"
+    [[ "$PARENT_NAME" == --* ]] && PARENT_NAME=""
+  fi
+  if [ -z "$PERM" ]; then
+    PERM="$(printf '%s\n' "$PARENT_CMD" | awk 'prev=="--permission-mode"{print; exit} {prev=$0}')"
+  fi
+else
+  echo "spawn-session: warning: no calling Claude session with a message socket found." >&2
+  echo "  (In a desktop-app session, use the app's start_session instead.)" >&2
+  echo "  The child will start, but it will not know where to report." >&2
+fi
+PERM="${PERM:-auto}"
+
+# --- optional worktree
+if [ "$WORKTREE" = 1 ]; then
+  SLUG="${SLUG:-$(printf '%s' "$NAME" | tr '/ ' '--' | tr -cd 'A-Za-z0-9._-')}"
+  REPO="$(git -C "$CWD" rev-parse --show-toplevel)"
+  MAIN="$(git -C "$REPO" worktree list --porcelain | awk '/^worktree /{print $2; exit}')"
+  WT="$MAIN/.claude/worktrees/$SLUG"
+  BRANCH="claude/$SLUG"
+  if [ "$DRY" = 1 ]; then
+    echo "[dry-run] git -C $MAIN worktree add -b $BRANCH $WT HEAD; cp -p $MAIN/.env $WT/"
+  else
+    [ -e "$WT" ] && { echo "spawn-session: $WT already exists" >&2; exit 1; }
+    git -C "$MAIN" worktree add -q -b "$BRANCH" "$WT" HEAD
+    [ -f "$MAIN/.env" ] && cp -p "$MAIN/.env" "$WT/"
+    echo "worktree: $WT (branch $BRANCH)"
+  fi
+  CWD="$WT"
+fi
+
+# --- the child's first prompt: who it is, who started it, how to report
+HEADER="[spawn-session] You are a background Claude session named \"$NAME\", started by another Claude session"
+if [ -n "$PARENT_ADDR" ]; then
+  HEADER+=" (the parent) named \"${PARENT_NAME:-unnamed}\", whose message address is $PARENT_ADDR."
+  HEADER+=" Your plain-text output is not visible to the parent: talk to it with SendMessage (load it with ToolSearch if it is deferred), using that address as \`to\`"
+  [ -n "$PARENT_NAME" ] && HEADER+=" (its name also works)"
+  HEADER+=". Send it a short report when you finish, when you are blocked on a decision only it or the user can make, and when something it needs to know happens. Its messages to you arrive by themselves."
+else
+  HEADER+=", whose address is unknown: report in your final message, and to the user."
+fi
+HEADER+=" The user may also talk to you directly from the Claude app. Follow CLAUDE.md as usual."
+PROMPT="$HEADER
+
+Task:
+$TASK"
+
+CMD=(claude --bg --permission-mode "$PERM" -n "$NAME")
+[ "$RC" = 1 ] && CMD+=(--remote-control "$NAME")
+[ -n "$MODEL" ] && CMD+=(--model "$MODEL")
+[ -n "$EFFORT" ] && CMD+=(--effort "$EFFORT")
+
+if [ "$DRY" = 1 ]; then
+  echo "[dry-run] cd $CWD && ${CMD[*]} <prompt>"
+  echo "--- prompt ---"; printf '%s\n' "$PROMPT"
+  exit 0
+fi
+
+OUT="$(cd "$CWD" && "${CMD[@]}" "$PROMPT" 2>&1)" || { printf '%s\n' "$OUT" >&2; exit 1; }
+printf '%s\n' "$OUT"
+SHORT="$(printf '%s\n' "$OUT" | sed -n 's/^backgrounded · \([0-9a-f]*\) · .*/\1/p' | head -1)"
+SID="$(claude agents --json 2>/dev/null | python3 -c 'import json,sys
+for a in json.load(sys.stdin):
+    if a.get("sessionId","").startswith(sys.argv[1]): print(a["sessionId"]); break' "${SHORT:-none}" || true)"
+mkdir -p "$STATE_DIR"
+printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -Is)" "${SID:-$SHORT}" "$NAME" "${PARENT_NAME:-?}" "$PARENT_ADDR" "$CWD" >> "$STATE_DIR/sessions.tsv"
+echo "child: $NAME (id ${SID:-$SHORT}) in $CWD, permission mode $PERM"
+echo "message it with SendMessage to \"$NAME\"; ask for a notice when it goes idle with notify_when_idle"

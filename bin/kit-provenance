@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# kit-provenance: vendor / diff / upgrade the generic provenance package (~/research-kit/provenance/README.md).
+KIT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+exec python3 "$KIT/provenance/kit_provenance.py" "$@"

@@ -1,0 +1,6 @@
+*.pre-kit.*
+.env
+*.pem
+id_*
+__pycache__/
+.pytest_cache/

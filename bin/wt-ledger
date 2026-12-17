@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""wt-ledger: what unsaved work sits in git worktrees and side branches.
+
+For every worktree of a repo (and every recent branch whose worktree is gone)
+report commits not in the main branch, commits not pushed, uncommitted edits
+and untracked (non-ignored) files, plus a verdict:
+
+  ok        nothing to save: safe to remove the worktree
+  merge     has commits that are not in main (git cherry, so rebased/cherry-picked
+            commits count as merged; squash merges do not)
+  commit    has uncommitted edits to tracked files
+  untracked has untracked files that are not ignored (outputs, notes, plots)
+  orphan    branch has unmerged commits but no worktree any more
+
+Usage:
+  wt-ledger                 table for the repo containing cwd
+  wt-ledger --all           every repo under ~ that has side worktrees
+  wt-ledger --here          one line for the worktree containing cwd (exit 1 if unsaved)
+  wt-ledger --summary       a few lines on OTHER worktrees with unsaved work (SessionStart)
+  wt-ledger --json          machine-readable
+  wt-ledger backup [--all]  snapshot untracked files + uncommitted diff of every side
+                            worktree with unsaved work, and pin unmerged branch tips
+                            under refs/wt-backup/ (local only, never pushed). Keeps 14 days.
+
+Ignore list: ~/.config/wt-ledger/ignore, one path glob per line.
+Docs: ~/docs/wt_ledger.md
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+HOME = Path.home()
+STATE = HOME / ".local/state/wt-ledger"
+BACKUPS = STATE / "backups"
+IGNORE_FILE = HOME / ".config/wt-ledger/ignore"
+BACKUP_KEEP_DAYS = 14
+BACKUP_FILE_MAX = 50 * 2**20      # skip single untracked files larger than this
+BACKUP_TOTAL_MAX = 500 * 2**20    # stop adding untracked files past this per worktree
+ORPHAN_DAYS = 14                  # only list orphan branches with a tip newer than this
+STALE_DAYS = 3
+
+
+def git(cwd, *args, check=False) -> str:
+    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    if check and r.returncode:
+        raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def ignored_paths() -> list[str]:
+    try:
+        return [l.strip() for l in IGNORE_FILE.read_text().splitlines()
+                if l.strip() and not l.startswith("#")]
+    except OSError:
+        return []
+
+
+def is_ignored(path: str, pats: list[str]) -> bool:
+    return any(fnmatch.fnmatch(path, os.path.expanduser(p)) for p in pats)
+
+
+@dataclass
+class Repo:
+    common: Path          # the shared .git dir
+    main_wt: Path         # the primary worktree
+    main_branch: str
+    remote: str           # remote main tracks ("origin")
+
+
+@dataclass
+class Entry:
+    repo: str
+    path: str
+    branch: str
+    is_main: bool
+    exists: bool = True
+    prunable: bool = False
+    unmerged: int = 0         # commits not in main
+    unpushed: int = 0         # commits not on the remote
+    dirty: list[str] = field(default_factory=list)
+    untracked: list[str] = field(default_factory=list)
+    last_touched: float = 0.0
+    flags: list[str] = field(default_factory=list)
+
+    @property
+    def needs_attention(self) -> bool:
+        return bool(self.flags) and self.flags != ["ok"]
+
+    def age_days(self) -> float:
+        return (time.time() - self.last_touched) / 86400 if self.last_touched else 0.0
+
+    def short(self) -> str:
+        bits = []
+        if self.unmerged:
+            bits.append(f"{self.unmerged} commit{'s' * (self.unmerged != 1)} not in main")
+        if self.unpushed and not self.is_main:
+            bits.append(f"{self.unpushed} unpushed")
+        if self.dirty:
+            bits.append(f"{len(self.dirty)} uncommitted")
+        if self.untracked:
+            bits.append(f"{len(self.untracked)} untracked")
+        if not self.exists:
+            bits.append("worktree gone")
+        return ", ".join(bits) or "clean"
+
+
+def find_repo(path: Path) -> Repo | None:
+    common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not common:
+        return None
+    common = Path(common)
+    main_wt = common.parent if common.name == ".git" else common
+    head = git(common, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if head:
+        remote, main_branch = head.split("/", 1)
+    else:
+        main_branch = next((b for b in ("main", "master")
+                            if git(common, "rev-parse", "--verify", "-q", f"refs/heads/{b}")), "main")
+        up = git(common, "rev-parse", "--abbrev-ref", f"{main_branch}@{{u}}")
+        remote = up.split("/", 1)[0] if up else "origin"
+    return Repo(common, main_wt, main_branch, remote)
+
+
+def discover_repos() -> list[Repo]:
+    seen, out = set(), []
+    for g in sorted(HOME.glob("*/.git")):
+        r = find_repo(g.parent)
+        if r and r.common not in seen:
+            seen.add(r.common)
+            out.append(r)
+    return out
+
+
+def count_unmerged(repo: Repo, rev: str, ahead: int | None = None) -> int:
+    # git cherry marks commits with no patch-equivalent in main with "+". It is slow
+    # (~0.1 s), so skip it when a plain ahead count already says 0.
+    if ahead is None:
+        ahead = int(git(repo.common, "rev-list", "--count", f"{repo.main_branch}..{rev}") or 0)
+    if not ahead:
+        return 0
+    out = git(repo.common, "cherry", repo.main_branch, rev)
+    return sum(1 for l in out.splitlines() if l.startswith("+"))
+
+
+def mtime(p: Path) -> float:
+    try:
+        return p.lstat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def worktree_entry(repo: Repo, path: Path, branch: str, prunable: bool) -> Entry:
+    is_main = path == repo.main_wt
+    e = Entry(repo=str(repo.main_wt), path=str(path), branch=branch or "(detached)",
+              is_main=is_main, exists=path.is_dir(), prunable=prunable)
+    rev = f"refs/heads/{branch}" if branch else None
+    if e.exists:
+        rev = "HEAD"
+        st = subprocess.run(["git", "-C", str(path), "status", "--porcelain=v1", "-z",
+                             "--untracked-files=all", "--ignore-submodules"],
+                            capture_output=True, text=True).stdout
+        recs = st.split("\0")
+        i = 0
+        while i < len(recs):
+            r = recs[i]
+            if not r:
+                i += 1
+                continue
+            code, name = r[:2], r[3:]
+            if code == "??":
+                e.untracked.append(name)
+            else:
+                e.dirty.append(name)
+            if code[0] in "RC":   # rename/copy: next record is the source path
+                i += 1
+            i += 1
+    if rev:
+        if not is_main:
+            e.unmerged = count_unmerged(repo, git(path, "rev-parse", "HEAD") if e.exists else rev)
+        e.unpushed = int(git(path if e.exists else repo.common, "rev-list", "--count",
+                             rev, "--not", f"--remotes={repo.remote}") or 0)
+        e.last_touched = float(git(path if e.exists else repo.common,
+                                   "log", "-1", "--format=%ct", rev) or 0)
+    for f in (e.dirty + e.untracked)[:200]:
+        e.last_touched = max(e.last_touched, mtime(path / f))
+    if is_main:
+        e.flags = ["main"] + (["push"] if e.unpushed else [])
+    else:
+        if not e.exists and e.unmerged:
+            e.flags.append("orphan")
+        elif e.unmerged:
+            e.flags.append("merge")
+        if e.dirty:
+            e.flags.append("commit")
+        if e.untracked:
+            e.flags.append("untracked")
+        e.flags = e.flags or ["ok"]
+    return e
+
+
+def ledger(repo: Repo, orphan_days: int = ORPHAN_DAYS) -> tuple[list[Entry], int]:
+    """Worktree entries plus recent orphan branches; also returns # older orphans hidden."""
+    pats = ignored_paths()
+    out, checked_out = [], set()
+    block: dict[str, str] = {}
+    porcelain = git(repo.common, "worktree", "list", "--porcelain") + "\n\n"
+    for line in porcelain.splitlines():
+        if line.strip():
+            k, _, v = line.partition(" ")
+            block[k] = v
+            continue
+        if "worktree" in block:
+            p = Path(block["worktree"])
+            br = block.get("branch", "").removeprefix("refs/heads/")
+            checked_out.add(br)
+            if not is_ignored(str(p), pats):
+                out.append(worktree_entry(repo, p, br, "prunable" in block))
+        block = {}
+    hidden = 0
+    cutoff = time.time() - orphan_days * 86400
+    base = "%(refname:short)\t%(committerdate:unix)\t"
+    lines = git(repo.common, "for-each-ref", f"--format={base}%(ahead-behind:{repo.main_branch})", "refs/heads")
+    if not lines:       # git < 2.41 has no %(ahead-behind)
+        lines = git(repo.common, "for-each-ref", f"--format={base}", "refs/heads")
+    for line in lines.splitlines():
+        br, ts, ab = (line + "\t\t").split("\t")[:3]
+        if br in checked_out or br == repo.main_branch:
+            continue
+        ahead = int((ab or git(repo.common, "rev-list", "--count", f"{repo.main_branch}..refs/heads/{br}") or "0").split()[0])
+        if not ahead:
+            continue
+        if float(ts) < cutoff:
+            hidden += 1     # not cherry-checked: some may be merged by rebase
+            continue
+        if not count_unmerged(repo, f"refs/heads/{br}", ahead):
+            continue
+        out.append(worktree_entry(repo, repo.common / "<no worktree>" / br, br, False))
+    return out, hidden
+
+
+def here_entry() -> Entry | None:
+    top = git(Path.cwd(), "rev-parse", "--show-toplevel")
+    repo = find_repo(Path.cwd())
+    if not top or not repo:
+        return None
+    br = git(top, "symbolic-ref", "--short", "-q", "HEAD")
+    return worktree_entry(repo, Path(top), br, False)
+
+
+def tilde(p: str) -> str:
+    return p.replace(str(HOME), "~", 1)
+
+
+def print_table(entries: list[Entry], hidden: int, repo: Repo) -> None:
+    print(f"## {tilde(str(repo.main_wt))}  (main = {repo.main_branch}, remote = {repo.remote})")
+    rows = [("verdict", "branch", "path", "not-in-main", "unpushed", "uncommitted",
+             "untracked", "age")]
+    order = {"orphan": 0, "merge": 1, "commit": 2, "untracked": 3, "ok": 4, "main": 5}
+    n = lambda x: str(x) if x else "."
+    for e in sorted(entries, key=lambda e: (order[e.flags[0]], -e.last_touched)):
+        path = "-" if not e.exists else tilde(e.path)
+        rows.append(("+".join(e.flags), e.branch, path + (" [prunable]" if e.prunable else ""),
+                     n(e.unmerged) if not e.is_main else "-",
+                     n(e.unpushed), n(len(e.dirty)), n(len(e.untracked)),
+                     f"{e.age_days():.0f}d"))
+    w = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print("  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip())
+    if hidden:
+        print(f"(+{hidden} branches older than the orphan window with commits ahead of main "
+              f"and no worktree;"
+              f" --orphan-days 9999 to check them)")
+    print()
+
+
+def label(e: Entry) -> str:
+    """Branch, plus the path only when the dir name does not already say it."""
+    if not e.exists:
+        return f"{e.branch} (no worktree)"
+    name = Path(e.path).name
+    return e.branch if name in e.branch else f"{e.branch} ({tilde(e.path)})"
+
+
+def summary(repos: list[Repo], exclude: str | None, max_items: int = 5) -> str:
+    items = []
+    for repo in repos:
+        entries, _ = ledger(repo)
+        items += [e for e in entries
+                  if not e.is_main and e.needs_attention and e.path != exclude]
+    if not items:
+        return ""
+    items.sort(key=lambda e: -e.last_touched)
+    lines = [f"[wt-ledger] {len(items)} other branches hold work not in main"
+             " (`wt-ledger` for all; flag any this task overlaps):"]
+    for e in items[:max_items]:
+        bits = []
+        if e.unmerged:
+            bits.append(f"{e.unmerged} unmerged")
+        if e.dirty:
+            bits.append(f"{len(e.dirty)} uncommitted")
+        if e.untracked:
+            bits.append(f"{len(e.untracked)} untracked")
+        stale = " STALE" if e.age_days() > STALE_DAYS else ""
+        lines.append(f"- {label(e)}: {', '.join(bits)}, {e.age_days():.0f}d{stale}")
+    if len(items) > max_items:
+        lines.append(f"- +{len(items) - max_items} more")
+    return "\n".join(lines)
+
+
+def backup(repos: list[Repo], only: str | None = None, prune: bool = True) -> None:
+    day = time.strftime("%Y%m%d")
+    dest_root = BACKUPS / day
+    for repo in repos:
+        entries, _ = ledger(repo, orphan_days=9999)
+        for e in entries:
+            if e.is_main or not e.needs_attention or (only and e.path != only):
+                continue
+            # Pin the branch tip so the commits survive `git branch -D` + gc.
+            if e.unmerged:
+                tip = git(repo.common, "rev-parse", f"refs/heads/{e.branch}") if e.branch != "(detached)" \
+                    else git(e.path, "rev-parse", "HEAD")
+                if tip:
+                    name = e.branch if e.branch != "(detached)" else f"detached/{Path(e.path).name}"
+                    git(repo.common, "update-ref", f"refs/wt-backup/{name}", tip)
+            if not e.exists or not (e.dirty or e.untracked):
+                continue
+            slug = f"{repo.main_wt.name}__{Path(e.path).name}"
+            diff = subprocess.run(["git", "-C", e.path, "diff", "--binary", "HEAD"],
+                                  capture_output=True).stdout
+            h = hashlib.sha256(diff)
+            files = []
+            for f in sorted(e.untracked):
+                p = Path(e.path) / f
+                try:
+                    st = p.lstat()
+                except OSError:
+                    continue
+                files.append((f, st.st_size))
+                h.update(f"{f}\0{st.st_size}\0{st.st_mtime_ns}\0".encode())
+            digest = h.hexdigest()[:16]
+            # Skip if the newest existing snapshot of this worktree has the same content.
+            prev = sorted(BACKUPS.glob(f"*/{slug}/meta.json"))
+            if prev and json.loads(prev[-1].read_text()).get("digest") == digest:
+                os.utime(prev[-1].parent.parent)    # still current: keep it past BACKUP_KEEP_DAYS
+                continue
+            d = dest_root / slug
+            d.mkdir(parents=True, exist_ok=True)
+            skipped, total = [], 0
+            if diff:
+                (d / "uncommitted.diff").write_bytes(diff)
+            with tarfile.open(d / "untracked.tar.gz", "w:gz") as tar:
+                for f, size in files:
+                    if size > BACKUP_FILE_MAX or total + size > BACKUP_TOTAL_MAX:
+                        skipped.append(f)
+                        continue
+                    total += size
+                    tar.add(Path(e.path) / f, arcname=f, recursive=False)
+            meta = {**asdict(e), "digest": digest, "head": git(e.path, "rev-parse", "HEAD"),
+                    "skipped_large": skipped, "time": time.time()}
+            meta["dirty"], meta["untracked"] = e.dirty[:500], e.untracked[:500]
+            (d / "meta.json").write_text(json.dumps(meta, indent=1))
+            print(f"backed up {tilde(e.path)} -> {tilde(str(d))} "
+                  f"({len(files) - len(skipped)} files, {total / 2**20:.1f} MiB"
+                  + (f", skipped {len(skipped)} large" if skipped else "") + ")")
+    if not prune:
+        return
+    cutoff = time.time() - BACKUP_KEEP_DAYS * 86400
+    for d in BACKUPS.glob("*"):
+        if d.is_dir() and mtime(d) < cutoff:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", nargs="?", choices=["backup"])
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--here", action="store_true")
+    ap.add_argument("--summary", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--orphan-days", type=int, default=ORPHAN_DAYS)
+    a = ap.parse_args()
+
+    if a.here:
+        e = here_entry()
+        if not e:
+            return 0
+        if a.json:
+            print(json.dumps({**asdict(e), "short": e.short()}))
+        else:
+            print(f"{e.branch} ({tilde(e.path)}): {'+'.join(e.flags)}: {e.short()}")
+        return 1 if e.needs_attention else 0
+
+    if a.all:
+        repos = [r for r in discover_repos()
+                 if len(git(r.common, "worktree", "list").splitlines()) > 1]
+    else:
+        r = find_repo(Path.cwd())
+        if not r:
+            print("not in a git repo (use --all)", file=sys.stderr)
+            return 2
+        repos = [r]
+
+    if a.cmd == "backup":
+        backup(repos)
+        return 0
+    if a.summary:
+        top = git(Path.cwd(), "rev-parse", "--show-toplevel") or None
+        s = summary(repos, exclude=top)
+        if s:
+            print(s)
+        return 0
+    if a.json:
+        out = []
+        for r in repos:
+            entries, hidden = ledger(r, a.orphan_days)
+            out.append({"repo": str(r.main_wt), "hidden_orphans": hidden,
+                        "entries": [{**asdict(e), "short": e.short()} for e in entries]})
+        print(json.dumps(out, indent=1))
+        return 0
+    for r in repos:
+        entries, hidden = ledger(r, a.orphan_days)
+        print_table(entries, hidden, r)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

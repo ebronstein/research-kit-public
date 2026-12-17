@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Sync ~/research-kit with its git remote.
+#   kit-sync                          # pull only
+#   kit-sync "message" PATH...        # commit only PATHs; with KIT_SYNC_PUSH=1 also pull (rebase) and push
+#   kit-sync --status                 # list uncommitted changes in the kit, yours or not
+#
+# Several sessions edit the kit at once, so a commit takes only the paths you name; other
+# sessions' uncommitted edits stay where they are. PATHs may be kit-relative
+# (knowledge/foo.md), absolute, or the ~/docs, ~/bin, ~/.claude/{hooks,skills} symlinks
+# into the kit. New and deleted files work too. A path that still holds merge-conflict
+# markers is refused.
+#
+# Pushing is off until you set KIT_SYNC_PUSH=1 in ~/.config/research-kit/env: notes about your clusters don't
+# belong in a public fork, so turn it on only when the remote is your own private copy (see README).
+set -euo pipefail
+KIT_ENV="${RESEARCH_KIT_CONFIG:-$HOME/.config/research-kit}/env"
+# shellcheck disable=SC1090
+[ -f "$KIT_ENV" ] && . "$KIT_ENV"
+KIT="${KIT_DIR:-$HOME/research-kit}"   # KIT_DIR: for tests
+KIT="$(cd "$KIT" && pwd -P)"   # so paths compare equal when ~/research-kit is a symlink
+cd "$KIT"
+
+unmerged_warning() {
+  local u; u="$(git diff --name-only --diff-filter=U)"
+  [ -z "$u" ] && return 0
+  echo "kit-sync: WARNING: the pull's autostash could not restore uncommitted edits cleanly." >&2
+  echo "  These files now hold conflict markers (the edits are also kept in 'git stash list'):" >&2
+  printf '    %s\n' $u >&2
+  echo "  They are usually another session's uncommitted edits. Remove the markers by hand (for" >&2
+  echo "  append-only logs, keep both sides), then 'git -C $KIT restore --staged <file>...'" >&2
+  echo "  (clears the conflict; the edits stay uncommitted) and 'git -C $KIT stash drop'." >&2
+  return 1
+}
+
+if [ "${1:-}" = "--status" ]; then
+  git status --short
+  exit 0
+fi
+
+# An earlier pull may have left autostash conflicts in the tree; git can't pull past them.
+if ! unmerged_warning; then
+  echo "kit-sync: stopped before doing anything; resolve the files above first." >&2
+  exit 1
+fi
+
+if [ $# -eq 0 ]; then
+  git pull --rebase --autostash -q
+  unmerged_warning || true
+  git log -1 --format='kit at %h %s (%cr)'
+  exit 0
+fi
+
+MSG="$1"; shift
+if [ $# -eq 0 ]; then
+  echo "kit-sync: name the paths you changed: kit-sync \"$MSG\" PATH..." >&2
+  echo "  (other sessions may have uncommitted kit edits; those are not yours to commit)" >&2
+  echo "  Uncommitted changes in the kit now:" >&2
+  git status --short | sed 's/^/    /' >&2
+  exit 2
+fi
+
+# Resolve each PATH to a kit-relative path.
+REL=()
+for p in "$@"; do
+  case "$p" in
+    /*) abs="$p" ;;
+    *) if [ -e "$OLDPWD/$p" ] || [ -L "$OLDPWD/$p" ]; then abs="$OLDPWD/$p"; else abs="$KIT/$p"; fi ;;
+  esac
+  abs="$(realpath -m "$abs")"
+  case "$abs" in
+    "$KIT"/*) REL+=("${abs#"$KIT"/}") ;;
+    *) echo "kit-sync: $p is not inside $KIT" >&2; exit 2 ;;
+  esac
+done
+
+for r in "${REL[@]}"; do
+  if [ -f "$r" ] && grep -qE '^(<<<<<<< |>>>>>>> )' "$r"; then
+    echo "kit-sync: $r still has merge-conflict markers; resolve them first" >&2
+    exit 1
+  fi
+done
+
+KEEP=()
+for r in "${REL[@]}"; do
+  if [ -e "$r" ] || [ -L "$r" ] || [ -n "$(git ls-files -- "$r")" ]; then KEEP+=("$r")
+  else echo "kit-sync: skipping $r (no such file, and git has no record of it)" >&2; fi
+done
+[ ${#KEEP[@]} -gt 0 ] || { echo "nothing to commit"; exit 0; }
+REL=("${KEEP[@]}")
+git add -A -- "${REL[@]}"
+if git diff --cached --quiet -- "${REL[@]}"; then
+  echo "nothing to commit in: ${REL[*]}"
+else
+  # With paths, git commit records only those paths, even if other files are staged.
+  git commit -q -m "$MSG" -- "${REL[@]}"
+fi
+
+if [ "${KIT_SYNC_PUSH:-0}" != 1 ]; then
+  git log -1 --format='committed locally %h %s'
+  echo "not pushed: set KIT_SYNC_PUSH=1 in $KIT_ENV once the kit's remote is your own private copy"
+  exit 0
+fi
+
+if ! git pull --rebase --autostash -q; then
+  echo "kit-sync: pull --rebase failed (your commit conflicts with upstream); resolve, then 'git -C $KIT rebase --continue' and push" >&2
+  exit 1
+fi
+unmerged_warning || true
+git push -q
+git log -1 --format='pushed %h %s'

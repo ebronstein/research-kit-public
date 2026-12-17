@@ -1,0 +1,191 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["markdown>=3.5", "pymdown-extensions>=10", "pygments>=2.17"]
+# ///
+"""Convert Markdown files to PDFs (for reading on a phone, printing, emailing).
+
+  md2pdf a.md b.md                 # -> ./a.pdf ./b.pdf
+  md2pdf -o ~/out docs/*.md        # choose the output dir
+  md2pdf --combine notes.pdf *.md  # one PDF, one doc per section, page break between
+  md2pdf --no-header x.md          # skip the "path · exported <date>" line
+
+Renders GitHub-ish Markdown (tables, fenced code with highlighting, task lists, autolinks, strikethrough), strips
+YAML front matter, resolves relative image paths, and prints with headless Chromium. README.md/index.md are named
+after their directory (my-experiment/README.md -> my-experiment.pdf); remaining name clashes get a numeric suffix.
+
+Chromium lookup: $MD2PDF_CHROME, /opt/pw-browsers, ~/.cache/ms-playwright (newest), then chromium/chrome on PATH
+and the macOS Chrome app. If none is found:  uvx playwright install chromium-headless-shell
+"""
+import argparse
+import datetime as dt
+import glob
+import html
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import markdown
+
+CSS = """
+@page { size: A4; margin: 14mm 12mm; }
+body { font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 10.5pt; line-height: 1.45;
+       color: #222; margin: 0; }
+h1 { font-size: 18pt; border-bottom: 2px solid #ccc; padding-bottom: 4px; }
+h2 { font-size: 14pt; border-bottom: 1px solid #ddd; margin-top: 1.4em; }
+h3 { font-size: 12pt; }
+h1, h2, h3, h4 { page-break-after: avoid; }
+a { color: #0550ae; }
+code { font-family: Menlo, Consolas, 'DejaVu Sans Mono', monospace; font-size: 9pt; background: #f3f3f3;
+       padding: 1px 3px; border-radius: 3px; }
+pre, .highlight pre { background: #f6f8fa; padding: 8px; white-space: pre-wrap; word-break: break-word;
+       font-size: 8.5pt; border-radius: 4px; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; margin: 8px 0; font-size: 9pt; }
+tr { page-break-inside: avoid; }
+th, td { border: 1px solid #ccc; padding: 3px 6px; vertical-align: top; }
+th { background: #f0f0f0; }
+img { max-width: 100%; }
+blockquote { color: #555; border-left: 3px solid #ccc; margin-left: 0; padding-left: 10px; }
+ul.task-list, li.task-list-item { list-style: none; }
+li.task-list-item input { margin: 0 4px 0 -18px; }
+.md2pdf-src { color: #888; font-size: 8.5pt; margin-bottom: 10px; }
+.md2pdf-doc + .md2pdf-doc { page-break-before: always; }
+"""
+
+EXTENSIONS = ["tables", "fenced_code", "toc", "sane_lists", "attr_list", "md_in_html", "footnotes",
+              "pymdownx.tilde", "pymdownx.tasklist", "pymdownx.magiclink", "pymdownx.highlight",
+              "pymdownx.superfences"]
+EXT_CONFIG = {"pymdownx.highlight": {"noclasses": True, "pygments_style": "friendly"},
+              "pymdownx.tasklist": {"custom_checkbox": False}}
+
+LIST_ITEM = re.compile(r"^\s*([-*+]|\d+[.)])\s")
+
+
+def find_chrome():
+    env = os.environ.get("MD2PDF_CHROME")
+    if env:
+        return env
+    pats = []
+    for root in ["/opt/pw-browsers", os.path.expanduser("~/.cache/ms-playwright"),
+                 os.path.expanduser("~/Library/Caches/ms-playwright")]:
+        pats += [f"{root}/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell",
+                 f"{root}/chromium-*/chrome-linux*/chrome",
+                 f"{root}/chromium_headless_shell-*/chrome-mac*/chrome-headless-shell"]
+    hits = [p for pat in pats for p in glob.glob(pat) if os.access(p, os.X_OK)]
+    if hits:  # newest playwright revision first
+        return max(hits, key=lambda p: int(re.search(r"-(\d+)/", p).group(1)) if re.search(r"-(\d+)/", p) else 0)
+    for name in ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"]:
+        if shutil.which(name):
+            return shutil.which(name)
+    mac = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    if os.path.exists(mac):
+        return mac
+    sys.exit("md2pdf: no Chromium found. Install one with:  uvx playwright install chromium-headless-shell\n"
+             "or point MD2PDF_CHROME at a chrome/chromium binary.")
+
+
+def preprocess(text):
+    if text.startswith("---\n"):  # YAML front matter
+        end = text.find("\n---\n", 4)
+        if end > 0:
+            text = text[end + 5:]
+    # Python-Markdown needs a blank line before a list that follows a paragraph line; GitHub doesn't.
+    out, fence = [], False
+    for ln in text.split("\n"):
+        if ln.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+        if (not fence and LIST_ITEM.match(ln) and out and out[-1].strip() and not LIST_ITEM.match(out[-1])
+                and not out[-1].startswith((" ", "\t", "|", ">"))):
+            out.append("")
+        out.append(ln)
+    return "\n".join(out)
+
+
+def absolutize(body, base: pathlib.Path):
+    def fix(m):
+        attr, url = m.group(1), html.unescape(m.group(2))
+        if re.match(r"^([a-z][a-z0-9+.-]*:|#|/)", url, re.I):
+            return m.group(0)
+        return f'{attr}="{html.escape((base / url).resolve().as_uri())}"'
+    return re.sub(r'\b(src)="([^"]*)"', fix, body)
+
+
+def render(path: pathlib.Path, header: bool, today: str):
+    text = preprocess(path.read_text(encoding="utf-8"))
+    body = markdown.markdown(text, extensions=EXTENSIONS, extension_configs=EXT_CONFIG)
+    body = absolutize(body, path.resolve().parent)
+    title = re.search(r"<h1[^>]*>(.*?)</h1>", body, re.S)
+    title = re.sub(r"<[^>]+>", "", title.group(1)) if title else path.stem
+    src = f'<div class="md2pdf-src">{html.escape(str(path))} · exported {today}</div>' if header else ""
+    return title, f'<div class="md2pdf-doc">{src}{body}</div>'
+
+
+def page(title, inner):
+    return (f"<!doctype html><html><head><meta charset='utf-8'><title>{html.escape(title)}</title>"
+            f"<style>{CSS}</style></head><body>{inner}</body></html>")
+
+
+def print_pdf(chrome, html_text, out: pathlib.Path, tmp: pathlib.Path):
+    h = tmp / (out.stem + ".html")
+    h.write_text(html_text, encoding="utf-8")
+    cmd = [chrome, "--headless", "--no-sandbox", "--disable-gpu", "--no-pdf-header-footer",
+           "--allow-file-access-from-files", "--run-all-compositor-stages-before-draw",
+           f"--print-to-pdf={out}", h.as_uri()]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if r.returncode != 0 or not out.exists():
+        sys.exit(f"md2pdf: chromium failed on {out.name}:\n{r.stderr[-2000:]}")
+
+
+def out_names(paths):
+    names, used = [], set()
+    for p in paths:
+        stem = p.stem
+        if stem.lower() in {"readme", "index"} and p.resolve().parent.name:
+            stem = p.resolve().parent.name
+        name, i = stem, 2
+        while name in used:
+            name, i = f"{stem}_{i}", i + 1
+        used.add(name)
+        names.append(name + ".pdf")
+    return names
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    ap.add_argument("files", nargs="+", type=pathlib.Path)
+    ap.add_argument("-o", "--outdir", type=pathlib.Path, default=pathlib.Path("."))
+    ap.add_argument("--combine", metavar="NAME.pdf", help="write one PDF with all files, in order")
+    ap.add_argument("--no-header", action="store_true", help="omit the source-path/date line")
+    a = ap.parse_args()
+
+    missing = [str(p) for p in a.files if not p.is_file()]
+    if missing:
+        sys.exit("md2pdf: not found: " + ", ".join(missing))
+    chrome = find_chrome()
+    today = dt.date.today().isoformat()
+    a.outdir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="md2pdf-") as tmp:
+        tmp = pathlib.Path(tmp)
+        rendered = [render(p, not a.no_header, today) for p in a.files]
+        if a.combine:
+            out = a.outdir / (a.combine if a.combine.endswith(".pdf") else a.combine + ".pdf")
+            print_pdf(chrome, page(out.stem, "".join(b for _, b in rendered)), out.resolve(), tmp)
+            outs = [out]
+        else:
+            outs = []
+            for (title, b), name in zip(rendered, out_names(a.files)):
+                out = (a.outdir / name).resolve()
+                print_pdf(chrome, page(title, b), out, tmp)
+                outs.append(out)
+    for o in outs:
+        print(f"{o}  ({o.stat().st_size / 1e3:.0f} kB)")
+
+
+if __name__ == "__main__":
+    main()

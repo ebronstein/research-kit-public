@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# session-effort: show or change the reasoning effort of a running background Claude session on this machine, in place.
+#   session-effort                       list background sessions with their saved effort
+#   session-effort <id|name> <level>     low | medium | high | xhigh | max, for that session only
+# It opens the session in a short-lived tmux window, types /effort and picks the level with "s" (this session only).
+# `/effort <level>` typed directly also changes the default for new sessions, and `claude --resume <id> --effort <level>`
+# starts a copy of the session instead of changing it (Claude Code 2.1.348).
+set -euo pipefail
+saved() { python3 - "${1:-}" <<'P'
+import json,subprocess,sys,pathlib
+want=sys.argv[1]
+for a in json.loads(subprocess.check_output(["claude","agents","--json"])):
+    if "id" not in a or "pid" not in a or (want and want not in (a["id"],a.get("name"))): continue
+    f=pathlib.Path.home()/".claude/jobs"/a["id"]/"state.json"
+    fl=json.loads(f.read_text()).get("respawnFlags",[]) if f.exists() else []
+    print(a["id"],a.get("name"),a.get("status"),fl[fl.index("--effort")+1] if "--effort" in fl else "default",sep="\t")
+P
+}
+[ $# -eq 0 ] && { saved; exit; }
+[ $# -eq 2 ] || { sed -n 2,7p "$0"; exit 2; }
+case $2 in low) n=0;; medium) n=1;; high) n=2;; xhigh) n=3;; max) n=4;; *) echo "unknown level: $2" >&2; exit 2;; esac
+row=$(saved "$1"); [ "$(grep -c . <<<"$row")" = 1 ] || { echo "need exactly one running background session called '$1':" >&2; saved >&2; exit 1; }
+id=${row%%$'\t'*}; t=effort-$id
+tmux new-session -d -s "$t" -x 150 -y 45 "claude attach $id"; trap 'tmux kill-session -t "$t" 2>/dev/null || true' EXIT
+pane() { tmux capture-pane -t "$t" -p | sed 's/\xc2\xa0/ /g'; }
+sleep 6
+# don't type over a draft or a permission prompt
+pane | grep -qE '^❯[[:space:]]*$' || { echo "$1: the prompt isn't empty or not visible; nothing changed" >&2; exit 1; }
+tmux send-keys -t "$t" -l /effort; sleep 1; tmux send-keys -t "$t" Enter; sleep 3
+pane | grep -q 's to use this session only' || { echo "$1: the effort picker didn't open; nothing changed" >&2; tmux send-keys -t "$t" Escape; exit 1; }
+for _ in 1 2 3 4 5; do tmux send-keys -t "$t" Left; sleep 0.2; done
+for ((i = 0; i < n; i++)); do tmux send-keys -t "$t" Right; sleep 0.2; done
+tmux send-keys -t "$t" -l s; sleep 3
+pane | grep -E 'Set effort level to|Kept effort' | tail -1
+saved "$id"
